@@ -1,0 +1,17 @@
+{
+ "name": "dgen_t2iadapter",
+ "group": "GEN2",
+ "stage": "S-infer",
+ "verdict": "pass",
+ "reason": "follows the edge map",
+ "metric": "edge F1",
+ "value": 0.6307,
+ "chance": 0.3798,
+ "first10_loss": null,
+ "last10_loss": null,
+ "gpu_h": 0.004,
+ "gpu": "0",
+ "seed": 777,
+ "date": "2026-12-16 07:20",
+ "notes": "chance = F1 against another frame's edges"
+}
