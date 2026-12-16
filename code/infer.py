@@ -278,9 +278,69 @@ def task_ovd(name, dev):
         f"car {aps[0]:.3f}, pedestrian {aps[1]:.3f}; 50 test frames; boxes from GT instance masks"
 
 
+# ------------------------------------------------------------------ pose (ViTPose) and COCO instance segmentation
+def ped_boxes(n=60):
+    out = []
+    for p0, _ in frames(200):
+        for c, b in gt_boxes(p0):
+            if c == 1 and (b[3] - b[1]) > 60:                     # pedestrians at least 60 px tall
+                out.append((p0, b))
+    return out[:n]
+
+
+def task_pose(name, dev):
+    from transformers import AutoProcessor, VitPoseForPoseEstimation
+    repo = {"vitpose": "usyd-community/vitpose-base-simple"}[name]
+    proc = AutoProcessor.from_pretrained(repo)
+    m = VitPoseForPoseEstimation.from_pretrained(repo).to(dev).eval()
+    good = n = 0
+    for p, b in ped_boxes():
+        im = Image.open(p).convert("RGB")
+        box = [[b[0], b[1], b[2] - b[0], b[3] - b[1]]]                 # COCO xywh
+        x = proc(im, boxes=[box], return_tensors="pt").to(dev)
+        with torch.no_grad():
+            out = m(**x)
+        r = proc.post_process_pose_estimation(out, boxes=[box])[0][0]
+        kp, sc = r["keypoints"].cpu().numpy(), r["scores"].cpu().numpy()
+        inside = ((kp[:, 0] >= b[0] - 5) & (kp[:, 0] <= b[2] + 5) & (kp[:, 1] >= b[1] - 5) & (kp[:, 1] <= b[3] + 5))
+        upright = kp[0, 1] < min(kp[15, 1], kp[16, 1])                  # nose above both ankles (COCO order)
+        good += (inside & (sc > 0.3)).sum() >= 10 and upright
+        n += 1
+    v = good / max(n, 1)
+    return "plausible poses", v, 0.0, v > 0.6, f"{n} pedestrian boxes from GT masks (>= 60 px); plausible = >= 10 " \
+        "confident keypoints inside the box and nose above the ankles"
+
+
+def task_pano(name, dev):
+    from transformers import pipeline
+    repo = {"mask2former": "facebook/mask2former-swin-small-coco-instance",
+            "oneformer": "shi-labs/oneformer_coco_swin_large"}[name]
+    pipe = pipeline("image-segmentation", model=repo, device=0 if dev.type == "cuda" else -1)
+    dets, gts = {0: [], 1: []}, {0: [], 1: []}
+    for p0, _ in frames(50):
+        im = Image.open(p0).convert("RGB")
+        segs = pipe(im, subtask="instance") if name == "oneformer" else pipe(im)
+        d = []
+        for sgm in segs:
+            lab = {"car": 0, "person": 1}.get(sgm["label"])
+            if lab is None:
+                continue
+            mk = np.asarray(sgm["mask"]) > 0
+            ys, xs = np.nonzero(mk)
+            if len(xs):
+                d.append((lab, float(sgm.get("score") or 1.0), [xs.min(), ys.min(), xs.max(), ys.max()]))
+        g = gt_boxes(p0)
+        for c in (0, 1):
+            dets[c].append([(s_, b_) for cc, s_, b_ in d if cc == c])
+            gts[c].append([b_ for cc, b_ in g if cc == c])
+    aps = [ap50(dets[c], gts[c], c) for c in (0, 1)]
+    return "AP50 (11-pt)", float(np.mean(aps)), 0.0, float(np.mean(aps)) > 0.1, \
+        f"car {aps[0]:.3f}, pedestrian {aps[1]:.3f} (COCO 'car' / 'person'); boxes from predicted instance masks"
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--task", required=True, choices=["flow", "match", "depth", "ovd"])
+    ap.add_argument("--task", required=True, choices=["flow", "match", "depth", "ovd", "pose", "pano"])
     ap.add_argument("--model", required=True)
     a = ap.parse_args()
     seed_all()
@@ -288,7 +348,7 @@ def main():
     run = Run(f"{a.task}_{a.model}", a.task.upper(), "S-infer", 60)
     try:
         metric, value, ref, ok, notes = {"flow": task_flow, "match": task_match, "depth": task_depth,
-                                         "ovd": task_ovd}[a.task](a.model, dev)
+                                         "ovd": task_ovd, "pose": task_pose, "pano": task_pano}[a.task](a.model, dev)
     except (ImportError, ModuleNotFoundError, OSError, RuntimeError, AssertionError) as e:
         msg = f"{type(e).__name__}: {str(e).splitlines()[0][:140] if str(e) else ''}"
         if isinstance(e, AssertionError):
